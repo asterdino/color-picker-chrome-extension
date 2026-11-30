@@ -2,7 +2,7 @@
   <img src="icons/icon128.png" width="96" alt="Quick Color Picker icon">
 </p>
 
-<h1 align="center">Quick Color Picker</h1>
+<h1 align="center">Quick Color Picker - Chrome Extension</h1>
 
 <p align="center">
   A Chrome extension for picking colors fast: <b>click the icon, click a color, press Ctrl+V.</b><br>

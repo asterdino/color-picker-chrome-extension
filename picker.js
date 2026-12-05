@@ -1,10 +1,12 @@
 // In-page color picker. Injected by background.js on toolbar click.
 //
 // Live mode (default): the page keeps running (hover, animation, video).
-//   Tab screenshots refresh ~2x/sec to feed the magnifier; a click takes a
-//   fresh screenshot with our UI hidden, so the picked pixel is exact.
-// Freeze mode (toggle): one screenshot is shown over the page and picked
+//   Chrome allows 2 tab screenshots per second. The magnifier uses one of them
+//   (about 1 refresh per second) and the other is always kept free, so a press
+//   takes a fresh screenshot at once and the pixel is read from it.
+// Freeze mode (toggle or F): one screenshot is shown over the page and picked
 //   from, so hover effects and motion don't change the color.
+// Pick from screen: Chrome's own eyedropper, which also works outside the tab.
 (() => {
   'use strict';
   if (window.__qcpStart) return; // already loaded in this page
@@ -14,11 +16,16 @@
   const GRID = 11;          // sampled pixels per side (odd, so there's a center)
   const MAG = 132;          // magnifier size in CSS px
   const OFFSET = 30;        // magnifier distance from cursor
-  const CAPTURE_GAP = 550;  // Chrome allows 2 tab captures per second
+  // Chrome's capture quota: 2 calls in a 1 s window that opens at the first call
+  // after the previous window ended. The extra 50 ms covers the trip to Chrome.
+  const QUOTA_WINDOW = 1050;
+  const QUOTA_ERR = /MAX_CAPTURE_VISIBLE_TAB/;
+  const MAX_TRIES = 3;
   const PAD = { mag: 20, panel: 28 }; // our UI (and its shadow) in live screenshots
   const BLOCKED = ['pointerdown', 'mousedown', 'pointerup', 'mouseup', 'click', 'dblclick', 'auxclick', 'contextmenu'];
+  const RELEASE = ['pointerup', 'mouseup', 'click', 'dblclick', 'auxclick'];
   const SCROLL_KEYS = new Set([' ', 'PageUp', 'PageDown', 'Home', 'End']);
-  const DEFAULT_HINT = 'Esc to cancel';
+  const DEFAULT_HINT = 'F to freeze · Esc to cancel';
 
   const MONO = 'ui-monospace, "SF Mono", "Cascadia Mono", Consolas, monospace';
   const CSS = `
@@ -32,6 +39,7 @@
     .shot, .layer { position: absolute; left: 0; top: 0; display: none; }
     .frozen .shot { display: block; }
     .frozen .layer { display: block; pointer-events: auto; cursor: crosshair; }
+    .native .mag, .native .panel { visibility: hidden !important; }
 
     .mag {
       position: absolute; left: 0; top: 0; width: ${MAG}px;
@@ -41,7 +49,9 @@
       display: block; width: ${MAG}px; height: ${MAG}px;
       border-radius: 50%; border: 3px solid #121417;
       box-shadow: 0 0 0 1px rgba(255,255,255,.25);
+      transition: opacity .1s;
     }
+    .mag.stale .zoom { opacity: .35; }
     .mag-label {
       display: flex; align-items: center; justify-content: center; gap: 6px;
       width: max-content; margin: 6px auto 0; padding: 3px 8px;
@@ -67,6 +77,7 @@
     }
     .btn:hover { color: #f2f4f7; background: #252930; }
     .btn:disabled { opacity: .35; cursor: default; background: none; }
+    .btn.screen { font-size: 12px; font-weight: 600; color: #f2f4f7; padding: 3px 8px; }
 
     .swatches { display: grid; grid-template-columns: repeat(8, 1fr); gap: 5px; }
     .swatch {
@@ -104,7 +115,7 @@
     .toggle input:checked + .track { background: #4f9cff; }
     .toggle input:checked + .track .thumb { transform: translateX(13px); background: #fff; }
     .toggle input:focus-visible + .track { outline: 2px solid #4f9cff; outline-offset: 2px; }
-    .hint { font-size: 11px; color: #8b939e; }
+    .hint { font-size: 11px; color: #8b939e; padding: 0 2px; margin-top: -2px; }
     .hint.err { color: #ff6b6b; }
 
     .toast {
@@ -149,13 +160,14 @@
           </dl>
         </section>
         <footer>
-          <label class="toggle" title="Freeze the page so hover effects and motion don't change the color">
+          <label class="toggle" title="Freeze the page (F) so hover effects and motion don't change the color">
             <input type="checkbox" class="freeze">
             <span class="track"><span class="thumb"></span></span>
             <span>Freeze page</span>
           </label>
-          <span class="hint">${DEFAULT_HINT}</span>
+          <button class="btn screen" type="button" title="Pick a color anywhere on your screen, even outside Chrome">Pick from screen</button>
         </footer>
+        <p class="hint">${DEFAULT_HINT}</p>
       </aside>
     </div>
     <div class="toast" hidden><i class="dot"></i><span></span></div>
@@ -239,6 +251,53 @@
     }
   }
 
+  // A pick happens on press. Keep the release and its click away from the page
+  // after we close, so they don't follow a link or press a button.
+  function swallowRelease() {
+    let timer = 0;
+    const stop = () => {
+      clearTimeout(timer);
+      for (const t of RELEASE) window.removeEventListener(t, eat, true);
+    };
+    const eat = (e) => {
+      e.preventDefault();
+      e.stopImmediatePropagation();
+      if (e.type === 'click') stop();
+      else if (e.type === 'pointerup') { clearTimeout(timer); timer = setTimeout(stop, 300); }
+    };
+    for (const t of RELEASE) window.addEventListener(t, eat, true);
+    timer = setTimeout(stop, 10000);
+  }
+
+  /* ---------- Scroll helpers ---------- */
+
+  // The page plus every scrolling box under (x, y).
+  function scrollersAt(x, y) {
+    const list = [window];
+    const root = document.scrollingElement;
+    for (let n = document.elementFromPoint(x, y); n && list.length < 32; n = n.parentNode || n.host) {
+      if (n.nodeType === 1 && n !== root &&
+          (n.scrollHeight > n.clientHeight || n.scrollWidth > n.clientWidth)) list.push(n);
+    }
+    return list;
+  }
+
+  const offsetOf = (s) => (s === window ? [window.scrollX, window.scrollY] : [s.scrollLeft, s.scrollTop]);
+  const scrollKey = (list) => list.map((s) => offsetOf(s).join(',')).join(';');
+
+  // Stops smooth scrolling and momentum where they are. Setting the same offset
+  // can be a no-op, so step 1 px away and back in one task (nothing paints between).
+  function haltScroll(list) {
+    for (const s of list) {
+      const [l, t] = offsetOf(s);
+      try {
+        s.scrollTo({ left: l + (l >= 1 ? -1 : 1), top: t + (t >= 1 ? -1 : 1), behavior: 'instant' });
+        s.scrollTo({ left: l, top: t, behavior: 'instant' });
+      } catch { /* ignore */ }
+    }
+    return scrollKey(list);
+  }
+
   /* ---------- Picker ---------- */
 
   function createPicker() {
@@ -257,9 +316,10 @@
       clear: q('.clear'), move: q('.move'), close: q('.close'),
       preview: q('.preview'), codes: q('.codes'),
       hex: q('[data-f="hex"] dd'), rgb: q('[data-f="rgb"] dd'), hsl: q('[data-f="hsl"] dd'),
-      freeze: q('.freeze'), hint: q('.hint'),
+      freeze: q('.freeze'), screen: q('.screen'), hint: q('.hint'),
       toast: q('.toast'), toastDot: q('.toast .dot'), toastText: q('.toast span'),
     };
+    el.screen.hidden = typeof window.EyeDropper !== 'function';
 
     const dpr = window.devicePixelRatio || 1;
     const zctx = el.zoom.getContext('2d');
@@ -268,26 +328,58 @@
     tile.width = tile.height = GRID;
     const tctx = tile.getContext('2d');
 
-    // Latest tab screenshot (device pixels) + where our UI was when it was taken.
+    // Newest tab screenshot (device pixels) + where our UI was when it was taken.
     const buf = document.createElement('canvas');
     const bctx = buf.getContext('2d', { willReadFrequently: true });
-    let latest = null; // { sx, sy, masks }
+    let latest = null; // { sx, sy, masks, t0 }
+
+    // One pixel, read straight from a fresh screenshot when picking.
+    const one = document.createElement('canvas');
+    one.width = one.height = 1;
+    const octx = one.getContext('2d', { willReadFrequently: true });
+    octx.globalCompositeOperation = 'copy';
+    octx.imageSmoothingEnabled = false;
 
     let pos = null;        // cursor, CSS px
     let current = null;    // formats() of the color under the cursor
     let recent = [];
     let frozen = false;
+    let native = false;    // Chrome's eyedropper is open
+    let nativeAbort = null;
+    let nativeEndedAt = -Infinity;
     let busy = false;      // picking or toggling freeze
     let done = false;
     let looping = false;
     let cursorOn = false;
+    let held = false;      // primary button is down
+    let lastScrollAt = -Infinity;
     let raf = 0;
     let hintTimer = 0;
 
+    const live = () => !done && !frozen && !native;
+
     /* ----- screenshots ----- */
 
-    let chain = Promise.resolve();
-    let lastCaptureAt = -Infinity;
+    // Our copy of Chrome's capture quota (see QUOTA_WINDOW).
+    let quota = { id: 0, end: -Infinity, left: 0 };
+
+    // The live loop only opens new windows, which leaves the second call of each
+    // window free. Priority captures (picks, freezes) may take that one.
+    async function acquire(priority, wanted) {
+      for (;;) {
+        if (!wanted()) throw new Error('cancelled');
+        const now = performance.now();
+        if (now >= quota.end) {
+          quota = { id: quota.id + 1, end: now + QUOTA_WINDOW, left: 1 };
+          return { id: quota.id, opened: true };
+        }
+        if (priority && quota.left > 0) {
+          quota.left--;
+          return { id: quota.id, opened: false };
+        }
+        await sleep(quota.end - now);
+      }
+    }
 
     function uiRects() {
       if (el.wrap.style.visibility === 'hidden') return [];
@@ -302,44 +394,69 @@
 
     const masked = (f, x, y) => f.masks.some((m) => x >= m.l && x <= m.r && y >= m.t && y <= m.b);
 
-    // Serialized and rate-limited. With hide:true our UI is hidden for the
-    // capture (the caller restores it), so the screenshot is clean.
-    function capture({ hide = false } = {}) {
-      const run = async () => {
-        const wait = lastCaptureAt + CAPTURE_GAP - performance.now();
-        if (wait > 0) await sleep(wait);
-        if (done) throw new Error('closed');
-        if (hide) {
+    // Takes one tab screenshot. With hide:true our UI is hidden for it (the
+    // caller restores it). Returns { bitmap, sx, sy, masks, t0 }.
+    async function capture({ priority = false, hide = false } = {}) {
+      const wanted = priority ? () => !done : live;
+      for (let attempt = 1; ; attempt++) {
+        const slot = await acquire(priority, wanted);
+        if (hide && el.wrap.style.visibility !== 'hidden') {
           el.wrap.style.visibility = 'hidden';
           await nextFrames();
         }
         const masks = uiRects();
-        lastCaptureAt = performance.now();
+        const t0 = performance.now();
         const res = await chrome.runtime.sendMessage({ type: 'qcp-capture' });
-        if (!res || !res.dataUrl) throw new Error((res && res.error) || 'Capture failed');
+        // Chrome opened the window somewhere between sending and now.
+        if (slot.opened && quota.id === slot.id) quota.end = Math.max(quota.end, performance.now() + QUOTA_WINDOW);
+        if (done) throw new Error('closed');
+        if (!res || !res.dataUrl) {
+          const msg = (res && res.error) || 'Capture failed';
+          if (QUOTA_ERR.test(msg) && attempt < MAX_TRIES) {
+            quota = { id: quota.id + 1, end: performance.now() + QUOTA_WINDOW, left: 0 };
+            continue;
+          }
+          throw new Error(msg);
+        }
         masks.push(...uiRects()); // UI may have moved while capturing
         const bitmap = await createImageBitmap(dataUrlToBlob(res.dataUrl));
-        if (buf.width !== bitmap.width) buf.width = bitmap.width;
-        if (buf.height !== bitmap.height) buf.height = bitmap.height;
-        bctx.drawImage(bitmap, 0, 0);
-        bitmap.close();
-        latest = { sx: buf.width / window.innerWidth, sy: buf.height / window.innerHeight, masks };
-        return latest;
-      };
-      const p = chain.then(run, run);
-      chain = p.catch(() => {});
-      return p;
+        if (done) { bitmap.close(); throw new Error('closed'); }
+        return {
+          bitmap, masks, t0,
+          sx: bitmap.width / window.innerWidth,
+          sy: bitmap.height / window.innerHeight,
+        };
+      }
+    }
+
+    // Keeps the newest screenshot for the magnifier and freeze mode.
+    function commit(frame) {
+      if (!latest || frame.t0 >= latest.t0) {
+        if (buf.width !== frame.bitmap.width) buf.width = frame.bitmap.width;
+        if (buf.height !== frame.bitmap.height) buf.height = frame.bitmap.height;
+        bctx.drawImage(frame.bitmap, 0, 0);
+        latest = { sx: frame.sx, sy: frame.sy, masks: frame.masks, t0: frame.t0 };
+      }
+      frame.bitmap.close();
+    }
+
+    function pixelAt(frame, x, y) {
+      const px = Math.floor(x * frame.sx), py = Math.floor(y * frame.sy);
+      if (px < 0 || py < 0 || px >= frame.bitmap.width || py >= frame.bitmap.height) return null;
+      octx.drawImage(frame.bitmap, px, py, 1, 1, 0, 0, 1, 1);
+      const d = octx.getImageData(0, 0, 1, 1).data;
+      return toHex(d[0], d[1], d[2]);
     }
 
     async function startLoop() {
       if (looping) return;
       looping = true;
-      while (!done && !frozen) {
+      while (live()) {
         try {
-          await capture();
+          commit(await capture());
           schedule();
         } catch (err) {
-          if (done) break;
+          if (!live()) break;
           setHint("Can't read this page right now", true);
           await sleep(1000);
         }
@@ -347,6 +464,7 @@
       looping = false;
     }
 
+    // Frozen mode: read from the frozen screenshot.
     function sampleAt(x, y) {
       const f = latest;
       if (!f || masked(f, x, y)) return null;
@@ -403,8 +521,12 @@
       zctx.strokeStyle = '#fff';
       zctx.strokeRect(c0, c0, cell, cell);
 
+      // The page scrolled after this screenshot: it no longer matches the page.
+      const stale = !frozen && f.t0 < lastScrollAt;
+      el.mag.classList.toggle('stale', stale);
+
       const k = (half * GRID + half) * 4;
-      if (d[k + 3]) {
+      if (!stale && d[k + 3]) {
         current = formats(toHex(d[k], d[k + 1], d[k + 2]));
         el.magDot.style.background = current.hex;
         el.magText.textContent = current.hex;
@@ -412,7 +534,7 @@
       } else {
         current = null;
         el.magDot.style.background = 'transparent';
-        el.magText.textContent = '—';
+        el.magText.textContent = stale ? 'updating…' : '—';
       }
 
       // Keep the magnifier on screen and away from the cursor.
@@ -470,36 +592,51 @@
     /* ----- actions ----- */
 
     async function pickAt(x, y) {
-      if (done || busy) return;
+      if (done || busy || native) return;
       pos = { x, y };
       if (frozen) {
         const hex = sampleAt(x, y);
         if (hex) finish(hex);
         return;
       }
-      busy = true;
+      busy = true; // also holds the magnifier still until the pick is read
+      schedule();
+      const scrollers = scrollersAt(x, y);
+      // Our UI is drawn over the point only near the panel: then capture without it.
+      let hide = masked({ masks: uiRects() }, x, y);
+      let hex = null, scrolled = false;
       try {
-        // Fresh screenshot with our UI hidden, so hover states are current.
-        await capture({ hide: true });
-        const hex = sampleAt(x, y);
-        if (!hex) throw new Error('No pixel');
+        for (let tries = 0; tries < MAX_TRIES; tries++) {
+          const still = haltScroll(scrollers);
+          const frame = await capture({ priority: true, hide });
+          scrolled = scrollKey(scrollers) !== still;
+          if (scrolled) { commit(frame); continue; }          // retake from the stopped page
+          if (masked(frame, x, y)) { hide = true; commit(frame); continue; }
+          hex = pixelAt(frame, x, y);
+          commit(frame);
+          break;
+        }
+        if (!hex) throw new Error(scrolled ? 'scrolling' : 'no pixel');
         finish(hex);
-      } catch {
+      } catch (err) {
         if (done) return;
-        el.wrap.style.visibility = '';
-        setHint("Couldn't read that pixel. Try again.", true);
+        setHint(err.message === 'scrolling'
+          ? 'The page kept scrolling. Try again.'
+          : "Couldn't read that pixel. Try again.", true);
       } finally {
         busy = false;
+        if (!done) el.wrap.style.visibility = '';
       }
     }
 
     async function setFrozen(on) {
-      if (done || busy || on === frozen) { el.freeze.checked = frozen; return; }
+      if (done || busy || native || on === frozen) { el.freeze.checked = frozen; return; }
       busy = true;
       try {
         if (on) {
           frozen = true; // stops the live loop
-          await capture({ hide: true });
+          const frame = await capture({ priority: true, hide: true });
+          commit(frame);
           const w = window.innerWidth + 'px', h = window.innerHeight + 'px';
           el.shot.width = buf.width;
           el.shot.height = buf.height;
@@ -521,12 +658,38 @@
         if (!done) el.wrap.style.visibility = '';
         el.freeze.checked = frozen;
         busy = false;
+        schedule();
+      }
+    }
+
+    // Chrome's eyedropper: exact and instant, and works outside the tab too.
+    // It needs a click in the page, which the button click provides.
+    async function pickFromScreen() {
+      if (done || busy || native || typeof window.EyeDropper !== 'function') return;
+      native = true; // stops the live loop
+      nativeAbort = new AbortController();
+      el.wrap.classList.add('native'); // a frozen screenshot stays visible to pick from
+      try {
+        const res = await new window.EyeDropper().open({ signal: nativeAbort.signal });
+        const m = /^#?([0-9a-f]{6})$/i.exec((res && res.sRGBHex) || '');
+        if (!m) throw new Error('Unexpected color');
+        finish('#' + m[1].toUpperCase());
+      } catch (err) {
+        if (done) return;
+        native = false;
+        nativeEndedAt = performance.now();
+        el.wrap.classList.remove('native');
+        if (!err || err.name !== 'AbortError') setHint("Couldn't open the screen picker", true);
+        if (!frozen) startLoop();
+      } finally {
+        nativeAbort = null;
       }
     }
 
     async function finish(hex, text = hex) {
       if (done) return;
       done = true;
+      if (held) swallowRelease();
       removeListeners();
       release(); // a new pick can start while the toast is still showing
       setCursor(false);
@@ -544,7 +707,9 @@
     }
 
     function cancel() {
+      if (!done && held) swallowRelease();
       done = true;
+      if (nativeAbort) nativeAbort.abort();
       removeListeners();
       setCursor(false);
       teardown();
@@ -565,32 +730,47 @@
 
     const fromUI = (e) => e.composedPath().includes(host);
 
-    // Live mode: swallow page clicks (links, buttons, video) and pick instead.
-    // Hover still reaches the page, so hover colors show up.
+    // Registered first, so it sees presses that onBlock stops.
+    const onPress = (e) => { held = e.type === 'pointerdown' && e.button === 0; };
+
+    // Live mode: swallow page clicks (links, buttons, video) and pick on press
+    // instead. Hover still reaches the page, so hover colors show up.
     const onBlock = (e) => {
       if (done || fromUI(e)) return;
       e.preventDefault();
       e.stopImmediatePropagation();
+      if (native) return;
       if (e.type === 'contextmenu') cancel();
-      else if (e.type === 'click' && e.button === 0) pickAt(e.clientX, e.clientY);
+      else if (e.type === 'pointerdown' && e.button === 0 && e.isPrimary) pickAt(e.clientX, e.clientY);
     };
 
     const onMove = (e) => {
-      if (done) return;
+      if (done || native || (busy && !frozen)) return;
       if (e.composedPath().includes(el.panel)) { el.mag.hidden = true; return; }
       pos = { x: e.clientX, y: e.clientY };
       schedule();
     };
     const onOut = (e) => { if (!e.relatedTarget) el.mag.hidden = true; };
 
+    // While a pick or freeze runs the magnifier is held still, and the pick
+    // checks scrolling itself (our own scroll halt fires these events too).
+    const onScroll = () => {
+      if (frozen || busy) return;
+      lastScrollAt = performance.now();
+      schedule();
+    };
+
     const onKey = (e) => {
-      if (done) return;
+      if (done || native) return;
       const k = e.key;
       if ((k === ' ' || k === 'Enter') && e.composedPath().includes(el.panel)) return; // panel controls
       if (k === 'Escape') {
-        cancel();
+        // The Esc that closed Chrome's eyedropper may reach the page too.
+        if (performance.now() - nativeEndedAt > 400) cancel();
       } else if (k === 'Enter') {
         if (pos) pickAt(pos.x, pos.y);
+      } else if ((k === 'f' || k === 'F') && !e.ctrlKey && !e.metaKey && !e.altKey) {
+        if (!e.repeat) setFrozen(!frozen);
       } else if (k.startsWith('Arrow')) {
         const d = e.shiftKey ? 10 : 1;
         if (!pos) pos = { x: window.innerWidth / 2, y: window.innerHeight / 2 };
@@ -611,9 +791,13 @@
     const onResize = () => { if (frozen) setFrozen(false); }; // frozen image no longer fits
     const onHidden = () => { if (document.hidden) cancel(); };
 
-    el.layer.addEventListener('click', (e) => { if (e.button === 0) pickAt(e.clientX, e.clientY); });
+    el.layer.addEventListener('pointerdown', (e) => {
+      if (e.button !== 0) return;
+      e.preventDefault();
+      pickAt(e.clientX, e.clientY);
+    });
     el.layer.addEventListener('wheel', (e) => e.preventDefault(), { passive: false });
-    el.wrap.addEventListener('contextmenu', (e) => { e.preventDefault(); cancel(); });
+    el.wrap.addEventListener('contextmenu', (e) => { e.preventDefault(); if (!native) cancel(); });
 
     el.swatches.addEventListener('click', (e) => {
       const s = e.target.closest('.swatch');
@@ -632,20 +816,25 @@
     el.move.addEventListener('click', () => el.panel.classList.toggle('left'));
     el.close.addEventListener('click', cancel);
     el.freeze.addEventListener('change', () => setFrozen(el.freeze.checked));
+    el.screen.addEventListener('click', pickFromScreen);
 
     function addListeners() {
+      for (const t of ['pointerdown', 'pointerup', 'pointercancel']) window.addEventListener(t, onPress, true);
       for (const t of BLOCKED) window.addEventListener(t, onBlock, true);
       window.addEventListener('pointermove', onMove, { capture: true, passive: true });
       window.addEventListener('mouseout', onOut, true);
+      window.addEventListener('scroll', onScroll, { capture: true, passive: true });
       window.addEventListener('keydown', onKey, true);
       window.addEventListener('resize', onResize);
       document.addEventListener('visibilitychange', onHidden);
     }
 
     function removeListeners() {
+      for (const t of ['pointerdown', 'pointerup', 'pointercancel']) window.removeEventListener(t, onPress, true);
       for (const t of BLOCKED) window.removeEventListener(t, onBlock, true);
       window.removeEventListener('pointermove', onMove, true);
       window.removeEventListener('mouseout', onOut, true);
+      window.removeEventListener('scroll', onScroll, true);
       window.removeEventListener('keydown', onKey, true);
       window.removeEventListener('resize', onResize);
       document.removeEventListener('visibilitychange', onHidden);
